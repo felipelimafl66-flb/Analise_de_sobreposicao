@@ -1,0 +1,641 @@
+import re
+import unicodedata
+import xml.etree.ElementTree as ET
+
+from qgis.PyQt.QtCore import QMetaType, Qt
+from qgis.PyQt.QtGui import QColor
+from qgis.PyQt.QtWidgets import (
+    QAction,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+from qgis.core import (
+    Qgis,
+    QgsApplication,
+    QgsCoordinateTransform,
+    QgsDistanceArea,
+    QgsFeature,
+    QgsField,
+    QgsFillSymbol,
+    QgsGeometry,
+    QgsLinePatternFillSymbolLayer,
+    QgsMimeDataUtils,
+    QgsProject,
+    QgsSimpleLineSymbolLayer,
+    QgsSingleSymbolRenderer,
+    QgsSpatialIndex,
+    QgsUnitTypes,
+    QgsVectorLayer,
+    QgsWkbTypes,
+)
+from qgis.utils import iface
+
+# Mantém referência da janela não-modal aberta para evitar coleta de lixo do Python
+_DIALOGO_SOBREPOSICAO_ATIVO = None
+
+
+def _sanitizar_apelido(texto):
+    """Remove acentos e caracteres inválidos para nome de coluna."""
+    texto = unicodedata.normalize("NFKD", texto).encode("ASCII", "ignore").decode("ASCII")
+    texto = re.sub(r"[^a-zA-Z0-9]+", "_", texto.strip().lower()).strip("_")
+    return texto or "camada"
+
+
+def _camadas_poligono_projeto(excluir_id=None):
+    """Lista todas as camadas vetoriais de polígono carregadas no projeto."""
+    camadas = []
+    for lyr in QgsProject.instance().mapLayers().values():
+        if (
+            isinstance(lyr, QgsVectorLayer)
+            and lyr.geometryType() == QgsWkbTypes.PolygonGeometry
+            and lyr.id() != excluir_id
+        ):
+            camadas.append(lyr)
+    camadas.sort(key=lambda l: l.name().lower())
+    return camadas
+
+
+def _extrair_poligonos(geom):
+    """Garante que o resultado da intersecção contenha apenas geometrias de polígono."""
+    if geom is None or geom.isEmpty():
+        return QgsGeometry()
+    if QgsWkbTypes.geometryType(geom.wkbType()) == QgsWkbTypes.PolygonGeometry:
+        return geom
+    partes = [
+        sub
+        for sub in geom.asGeometryCollection()
+        if not sub.isEmpty()
+        and QgsWkbTypes.geometryType(sub.wkbType()) == QgsWkbTypes.PolygonGeometry
+    ]
+    return QgsGeometry.unaryUnion(partes) if partes else QgsGeometry()
+
+
+def _calcular_area_ha(geom, distance_area, unidade_ha):
+    if geom is None or geom.isEmpty():
+        return 0.0
+    area_bruta = distance_area.measureArea(geom)
+    return float(distance_area.convertAreaMeasurement(area_bruta, unidade_ha))
+
+
+def _aplicar_simbologia_hachura_roxa(camada):
+    """Aplica preenchimento hachurado roxo + contorno roxo com 60% de transparência."""
+    cor_roxa = QColor(128, 0, 180)
+
+    simbolo = QgsFillSymbol()
+    simbolo.deleteSymbolLayer(0)
+
+    # Hachura diagonal roxa
+    hachura = QgsLinePatternFillSymbolLayer()
+    hachura.setLineAngle(45.0)
+    hachura.setDistance(2.5)
+    hachura.setLineWidth(0.45)
+    hachura.setColor(cor_roxa)
+    simbolo.appendSymbolLayer(hachura)
+
+    # Contorno roxo
+    contorno = QgsSimpleLineSymbolLayer(cor_roxa, 0.5)
+    simbolo.appendSymbolLayer(contorno)
+
+    camada.setRenderer(QgsSingleSymbolRenderer(simbolo))
+    # 60% de transparência = 40% de opacidade (0.4)
+    camada.setOpacity(0.4)
+    camada.triggerRepaint()
+
+
+class ComboArrastarCamada(QComboBox):
+    """ComboBox que aceita arrastar camadas do Painel de Camadas, Navegador ou arquivos."""
+
+    def __init__(self, excluir_id=None, parent=None):
+        super().__init__(parent)
+        self.excluir_id = excluir_id
+        self.setAcceptDrops(True)
+        self.setMinimumWidth(240)
+        self.setToolTip("Arraste uma camada do Painel de Camadas aqui ou escolha na lista")
+        self.setStyleSheet(
+            "QComboBox { border: 1px dashed #666; padding: 4px 8px; border-radius: 4px; }"
+        )
+        self.recarregar_camadas()
+
+    def recarregar_camadas(self):
+        atual = self.currentData()
+        self.blockSignals(True)
+        self.clear()
+        self.addItem("Arraste uma camada aqui ou selecione...", None)
+        for lyr in _camadas_poligono_projeto(self.excluir_id):
+            self.addItem(lyr.name(), lyr.id())
+        if atual:
+            idx = self.findData(atual)
+            if idx >= 0:
+                self.setCurrentIndex(idx)
+        self.blockSignals(False)
+
+    def camada_selecionada(self):
+        lyr_id = self.currentData()
+        if not lyr_id:
+            return None
+        return QgsProject.instance().mapLayer(lyr_id)
+
+    def dragEnterEvent(self, event):
+        mime = event.mimeData()
+        if (
+            mime.hasFormat("application/qgis.layertreemodeldata")
+            or mime.hasFormat("application/x-vnd.qgis.qgis.uri")
+            or mime.hasUrls()
+        ):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        mime = event.mimeData()
+        camada_encontrada = None
+
+        # 1. Arrastado do Painel de Camadas do QGIS
+        if mime.hasFormat("application/qgis.layertreemodeldata"):
+            try:
+                xml_texto = bytes(mime.data("application/qgis.layertreemodeldata")).decode(
+                    "utf-8", errors="ignore"
+                )
+                raiz = ET.fromstring(xml_texto)
+                no = raiz.find(".//layer-tree-layer")
+                if no is not None:
+                    lyr_id = no.attrib.get("id")
+                    camada_encontrada = QgsProject.instance().mapLayer(lyr_id)
+            except Exception:
+                pass
+
+        # 2. Arrastado do Navegador do QGIS
+        if camada_encontrada is None and mime.hasFormat("application/x-vnd.qgis.qgis.uri"):
+            try:
+                uris = QgsMimeDataUtils.decodeUriList(mime)
+                if uris:
+                    u = uris[0]
+                    lyr = QgsVectorLayer(u.uri, u.name or "camada", u.providerKey or "ogr")
+                    if lyr.isValid() and lyr.geometryType() == QgsWkbTypes.PolygonGeometry:
+                        QgsProject.instance().addMapLayer(lyr)
+                        camada_encontrada = lyr
+            except Exception:
+                pass
+
+        # 3. Arrastado do Explorador de Arquivos (.shp, .gpkg, .geojson, .kml)
+        if camada_encontrada is None and mime.hasUrls():
+            for url in mime.urls():
+                caminho = url.toLocalFile()
+                if caminho:
+                    lyr = QgsVectorLayer(caminho, url.fileName().rsplit(".", 1)[0], "ogr")
+                    if lyr.isValid() and lyr.geometryType() == QgsWkbTypes.PolygonGeometry:
+                        QgsProject.instance().addMapLayer(lyr)
+                        camada_encontrada = lyr
+                        break
+
+        if (
+            isinstance(camada_encontrada, QgsVectorLayer)
+            and camada_encontrada.geometryType() == QgsWkbTypes.PolygonGeometry
+        ):
+            self.recarregar_camadas()
+            idx = self.findData(camada_encontrada.id())
+            if idx == -1:
+                self.addItem(camada_encontrada.name(), camada_encontrada.id())
+                idx = self.findData(camada_encontrada.id())
+            self.setCurrentIndex(idx)
+            event.acceptProposedAction()
+        else:
+            iface.messageBar().pushWarning(
+                "Sobreposição",
+                "Solte apenas camadas vetoriais do tipo Polígono.",
+            )
+            event.ignore()
+
+
+class LinhaCamadaSobreposicao(QWidget):
+    """Linha com área de arrasto/seleção da camada + campo de apelido + botão remover."""
+
+    def __init__(self, excluir_id, callback_remover, parent=None):
+        super().__init__(parent)
+        self.callback_remover = callback_remover
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 2, 0, 2)
+
+        self.combo_camada = ComboArrastarCamada(excluir_id=excluir_id, parent=self)
+        self.lbl_apelido = QLabel("Apelido:")
+        self.edit_apelido = QLineEdit()
+        self.edit_apelido.setPlaceholderText("ex: arl, app, embargos")
+        self.edit_apelido.setMinimumWidth(140)
+
+        self.btn_remover = QPushButton("✕")
+        self.btn_remover.setFixedWidth(28)
+        self.btn_remover.setToolTip("Remover esta camada")
+
+        layout.addWidget(self.combo_camada, 3)
+        layout.addWidget(self.lbl_apelido)
+        layout.addWidget(self.edit_apelido, 2)
+        layout.addWidget(self.btn_remover)
+
+        self.combo_camada.currentIndexChanged.connect(self._ao_trocar_camada)
+        self.btn_remover.clicked.connect(lambda: self.callback_remover(self))
+
+    def _ao_trocar_camada(self):
+        lyr = self.combo_camada.camada_selecionada()
+        if lyr and not self.edit_apelido.text().strip():
+            self.edit_apelido.setText(_sanitizar_apelido(lyr.name()))
+
+    def obter_dados(self):
+        lyr = self.combo_camada.camada_selecionada()
+        apelido = _sanitizar_apelido(self.edit_apelido.text() or (lyr.name() if lyr else ""))
+        return lyr, apelido
+
+
+class DialogoSobreposicao(QDialog):
+    """Janela NÃO-MODAL para configurar a análise comparativa de sobreposição."""
+
+    def __init__(self, camada_principal, parent=None):
+        super().__init__(parent)
+        self.camada_principal = camada_principal
+        self.linhas = []
+
+        # Permite clicar fora da janela para arrastar camadas do Painel de Camadas
+        self.setModal(False)
+        mod_non_modal = (
+            Qt.WindowModality.NonModal if hasattr(Qt, "WindowModality") else Qt.NonModal
+        )
+        self.setWindowModality(mod_non_modal)
+
+        self.setWindowTitle("Comparativo de Sobreposição em Lote")
+        self.resize(680, 460)
+
+        layout_principal = QVBoxLayout(self)
+
+        # Cabeçalho: Camada principal
+        lbl_principal = QLabel(
+            f"<b>Camada Principal (ativa):</b> {camada_principal.name()}"
+        )
+        layout_principal.addWidget(lbl_principal)
+
+        # Opção de feições selecionadas
+        qtd_sel = camada_principal.selectedFeatureCount()
+        self.chk_selecionadas = QCheckBox(
+            f"Usar somente as feições selecionadas ({qtd_sel} selecionada(s))"
+        )
+        self.chk_selecionadas.setEnabled(qtd_sel > 0)
+        self.chk_selecionadas.setChecked(qtd_sel > 0)
+        layout_principal.addWidget(self.chk_selecionadas)
+
+        # Base de cálculo da porcentagem sobre a camada principal
+        linha_pct = QHBoxLayout()
+        linha_pct.addWidget(QLabel("Calcular % principal sobre:"))
+        self.combo_base_pct = QComboBox()
+        self.combo_base_pct.addItem(
+            "Área total da camada principal (soma de todas as feições)", "total_camada"
+        )
+        self.combo_base_pct.addItem("Área individual de cada feição", "feicao")
+        linha_pct.addWidget(self.combo_base_pct, 1)
+        layout_principal.addLayout(linha_pct)
+
+        # Área de camadas de sobreposição
+        lbl_instrucao = QLabel(
+            "<b>Camadas para intersecção e sobreposição</b> "
+            "(arraste direto do Painel de Camadas ou selecione na lista):"
+        )
+        layout_principal.addWidget(lbl_instrucao)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.container_linhas = QWidget()
+        self.layout_linhas = QVBoxLayout(self.container_linhas)
+        self.layout_linhas.setAlignment(
+            Qt.AlignmentFlag.AlignTop if hasattr(Qt, "AlignmentFlag") else Qt.AlignTop
+        )
+        self.scroll.setWidget(self.container_linhas)
+        layout_principal.addWidget(self.scroll, 1)
+
+        # Botão adicionar linha
+        self.btn_adicionar = QPushButton("+ Adicionar camada de sobreposição")
+        self.btn_adicionar.clicked.connect(self.adicionar_linha)
+        layout_principal.addWidget(self.btn_adicionar)
+
+        # Começa com 2 linhas prontas
+        self.adicionar_linha()
+        self.adicionar_linha()
+
+        # Botões Executar / Fechar
+        std_btns = getattr(QDialogButtonBox, "StandardButton", QDialogButtonBox)
+        self.botoes = QDialogButtonBox(std_btns.Ok | std_btns.Cancel)
+        self.botoes.button(std_btns.Ok).setText("Gerar Intersecção")
+        self.botoes.button(std_btns.Cancel).setText("Fechar")
+        self.botoes.accepted.connect(self._executar)
+        self.botoes.rejected.connect(self.close)
+        layout_principal.addWidget(self.botoes)
+
+    def adicionar_linha(self):
+        linha = LinhaCamadaSobreposicao(
+            excluir_id=self.camada_principal.id(),
+            callback_remover=self.remover_linha,
+            parent=self.container_linhas,
+        )
+        self.layout_linhas.addWidget(linha)
+        self.linhas.append(linha)
+
+    def remover_linha(self, linha):
+        if len(self.linhas) <= 1:
+            return
+        self.linhas.remove(linha)
+        self.layout_linhas.removeWidget(linha)
+        linha.deleteLater()
+
+    def obter_camadas_configuradas(self):
+        resultado = []
+        usados = set()
+        for linha in self.linhas:
+            lyr, apelido = linha.obter_dados()
+            if lyr is None:
+                continue
+            apelido_final = apelido
+            contador = 2
+            while apelido_final in usados:
+                apelido_final = f"{apelido}_{contador}"
+                contador += 1
+            usados.add(apelido_final)
+            resultado.append((lyr, apelido_final))
+        return resultado
+
+    def _executar(self):
+        pares = self.obter_camadas_configuradas()
+        if not pares:
+            QMessageBox.warning(
+                self,
+                "Nenhuma camada informada",
+                "Arraste ou selecione pelo menos uma camada para fazer a sobreposição.",
+            )
+            return
+
+        sucesso = _processar_sobreposicao(
+            camada_principal=self.camada_principal,
+            pares_sobreposicao=pares,
+            usar_selecionadas=self.chk_selecionadas.isChecked(),
+            base_pct=self.combo_base_pct.currentData(),
+        )
+        if sucesso:
+            self.close()
+
+
+def _processar_sobreposicao(camada_principal, pares_sobreposicao, usar_selecionadas, base_pct):
+    cursor_espera = (
+        Qt.CursorShape.WaitCursor if hasattr(Qt, "CursorShape") else Qt.WaitCursor
+    )
+    QApplication.setOverrideCursor(cursor_espera)
+
+    try:
+        # Configura medição de área elipsoidal em hectares (padrão do projeto)
+        da = QgsDistanceArea()
+        da.setSourceCrs(
+            camada_principal.crs(), QgsProject.instance().transformContext()
+        )
+        elipsoide = QgsProject.instance().ellipsoid()
+        da.setEllipsoid(elipsoide if elipsoide else "EPSG:7019")
+
+        unidade_ha = (
+            Qgis.AreaUnit.Hectares
+            if hasattr(Qgis, "AreaUnit")
+            else QgsUnitTypes.AreaHectares
+        )
+        tipo_double = (
+            QMetaType.Type.Double if hasattr(QMetaType, "Type") else QMetaType.Double
+        )
+
+        # Coleta feições da camada principal
+        feicoes_principais = list(
+            camada_principal.getSelectedFeatures()
+            if usar_selecionadas
+            else camada_principal.getFeatures()
+        )
+
+        if not feicoes_principais:
+            iface.messageBar().pushWarning(
+                "Sobreposição", "Nenhuma feição encontrada na camada principal."
+            )
+            return False
+
+        # Pré-calcula geometrias válidas e áreas das feições principais
+        geoms_principais = []
+        areas_principais = []
+        for f in feicoes_principais:
+            g = f.geometry()
+            if not g.isGeosValid():
+                g = g.makeValid()
+            geoms_principais.append(g)
+            areas_principais.append(_calcular_area_ha(g, da, unidade_ha))
+
+        area_total_principal = sum(areas_principais)
+
+        # Prepara índices espaciais, reprojeções e ÁREA TOTAL de cada camada de sobreposição
+        dados_overlay = []
+        transform_ctx = QgsProject.instance().transformContext()
+
+        for lyr_ov, apelido in pares_sobreposicao:
+            precisa_transformar = lyr_ov.crs() != camada_principal.crs()
+            ct = (
+                QgsCoordinateTransform(lyr_ov.crs(), camada_principal.crs(), transform_ctx)
+                if precisa_transformar
+                else None
+            )
+
+            indice = QgsSpatialIndex()
+            geoms_ov = {}
+            area_total_ov = 0.0
+
+            for feat_ov in lyr_ov.getFeatures():
+                g_ov = QgsGeometry(feat_ov.geometry())
+                if g_ov.isEmpty():
+                    continue
+                if ct:
+                    g_ov.transform(ct)
+                if not g_ov.isGeosValid():
+                    g_ov = g_ov.makeValid()
+
+                area_total_ov += _calcular_area_ha(g_ov, da, unidade_ha)
+
+                f_idx = QgsFeature(feat_ov.id())
+                f_idx.setGeometry(g_ov)
+                indice.addFeature(f_idx)
+                geoms_ov[feat_ov.id()] = g_ov
+
+            dados_overlay.append((apelido, indice, geoms_ov, area_total_ov))
+
+        # Cria nova camada de saída do tipo MultiPolygon (somente geometria da intersecção)
+        nome_saida = f"{camada_principal.name()}_sobreposicao"
+        camada_saida = QgsVectorLayer("MultiPolygon", nome_saida, "memory")
+        camada_saida.setCrs(camada_principal.crs())
+        prov = camada_saida.dataProvider()
+
+        # Campos: originais + area_ha + [sobrep_X, pct_X, pct_ating_X] para cada camada
+        campos_saida = [QgsField(campo) for campo in camada_principal.fields()]
+
+        nomes_existentes = {c.name() for c in campos_saida}
+        campo_area_nome = "area_ha" if "area_ha" not in nomes_existentes else "area_orig_ha"
+        campos_saida.append(QgsField(campo_area_nome, tipo_double, "double", 20, 4))
+
+        for apelido, _, _, _ in dados_overlay:
+            campos_saida.append(
+                QgsField(f"sobrep_{apelido}", tipo_double, "double", 20, 4)
+            )
+            campos_saida.append(
+                QgsField(f"pct_{apelido}", tipo_double, "double", 10, 2)
+            )
+            campos_saida.append(
+                QgsField(f"pct_ating_{apelido}", tipo_double, "double", 10, 2)
+            )
+
+        prov.addAttributes(campos_saida)
+        camada_saida.updateFields()
+
+        # Calcula intersecções feição por feição
+        novas_feicoes = []
+        for feat_orig, g_orig, area_feat in zip(
+            feicoes_principais, geoms_principais, areas_principais
+        ):
+            atributos = list(feat_orig.attributes())
+            atributos.append(round(area_feat, 4))
+
+            denominador_principal = (
+                area_total_principal if base_pct == "total_camada" else area_feat
+            )
+
+            todas_intersecoes_feicao = []
+
+            for apelido, indice, geoms_ov, area_total_ov in dados_overlay:
+                candidatos = indice.intersects(g_orig.boundingBox())
+                intersecoes_ov = []
+
+                for fid in candidatos:
+                    g_ov = geoms_ov.get(fid)
+                    if g_ov and g_orig.intersects(g_ov):
+                        inter = _extrair_poligonos(g_orig.intersection(g_ov))
+                        if not inter.isEmpty():
+                            intersecoes_ov.append(inter)
+
+                if intersecoes_ov:
+                    uniao_ov = _extrair_poligonos(QgsGeometry.unaryUnion(intersecoes_ov))
+                    area_sobrep = _calcular_area_ha(uniao_ov, da, unidade_ha)
+                    if not uniao_ov.isEmpty():
+                        todas_intersecoes_feicao.append(uniao_ov)
+                else:
+                    area_sobrep = 0.0
+
+                pct_sobre_principal = (
+                    (area_sobrep / denominador_principal * 100.0)
+                    if denominador_principal > 0
+                    else 0.0
+                )
+                pct_camada_atingida = (
+                    (area_sobrep / area_total_ov * 100.0)
+                    if area_total_ov > 0
+                    else 0.0
+                )
+
+                atributos.append(round(area_sobrep, 4))
+                atributos.append(round(pct_sobre_principal, 2))
+                atributos.append(round(pct_camada_atingida, 2))
+
+            # Só adiciona na camada resultante se houve intersecção real
+            if not todas_intersecoes_feicao:
+                continue
+
+            geom_intersecao_final = _extrair_poligonos(
+                QgsGeometry.unaryUnion(todas_intersecoes_feicao)
+            )
+            if geom_intersecao_final.isEmpty():
+                continue
+
+            nova_feat = QgsFeature(camada_saida.fields())
+            nova_feat.setGeometry(geom_intersecao_final)
+            nova_feat.setAttributes(atributos)
+            novas_feicoes.append(nova_feat)
+
+        if not novas_feicoes:
+            iface.messageBar().pushInfo(
+                "Sobreposição",
+                "Nenhuma intersecção encontrada entre a camada ativa e as camadas informadas.",
+            )
+            return False
+
+        prov.addFeatures(novas_feicoes)
+        camada_saida.updateExtents()
+        _aplicar_simbologia_hachura_roxa(camada_saida)
+        QgsProject.instance().addMapLayer(camada_saida)
+
+        iface.messageBar().pushSuccess(
+            "Sobreposição Concluída",
+            f"Camada '{nome_saida}' criada com {len(novas_feicoes)} feição(ões) de intersecção.",
+        )
+        return True
+
+    finally:
+        QApplication.restoreOverrideCursor()
+
+
+def abrir_comparativo_sobreposicao():
+    global _DIALOGO_SOBREPOSICAO_ATIVO
+    camada_principal = iface.activeLayer()
+
+    if not camada_principal or not isinstance(camada_principal, QgsVectorLayer):
+        iface.messageBar().pushWarning(
+            "Sobreposição",
+            "Selecione uma camada vetorial de polígonos ativa na árvore de camadas.",
+        )
+        return
+
+    if camada_principal.geometryType() != QgsWkbTypes.PolygonGeometry:
+        iface.messageBar().pushWarning(
+            "Sobreposição",
+            f"A camada ativa '{camada_principal.name()}' precisa ser do tipo Polígono.",
+        )
+        return
+
+    # Fecha janela anterior se ainda estiver aberta
+    if _DIALOGO_SOBREPOSICAO_ATIVO is not None:
+        try:
+            _DIALOGO_SOBREPOSICAO_ATIVO.close()
+        except Exception:
+            pass
+
+    dlg = DialogoSobreposicao(camada_principal, iface.mainWindow())
+    _DIALOGO_SOBREPOSICAO_ATIVO = dlg
+    dlg.show()
+    dlg.raise_()
+
+
+def instalar_botao_sobreposicao():
+    nome_acao = "acao_comparativo_sobreposicao_lote"
+    acao_antiga = iface.mainWindow().findChild(QAction, nome_acao)
+    if acao_antiga:
+        iface.removeToolBarIcon(acao_antiga)
+        acao_antiga.deleteLater()
+
+    icone = QgsApplication.getThemeIcon("/mIconPolygonLayer.svg")
+    acao = QAction(icone, "Comparativo de Sobreposição (em lote)", iface.mainWindow())
+    acao.setObjectName(nome_acao)
+    acao.setToolTip(
+        "Cruza a camada ativa com múltiplas camadas (arraste ou selecione) e gera a intersecção com áreas e percentuais"
+    )
+    acao.triggered.connect(abrir_comparativo_sobreposicao)
+
+    iface.addToolBarIcon(acao)
+
+
+# Instala o botão na barra de ferramentas
+instalar_botao_sobreposicao()
